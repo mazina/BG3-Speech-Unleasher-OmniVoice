@@ -1,0 +1,89 @@
+#include "deferred_startup.h"
+#include <windows.h>
+#include <tlhelp32.h>
+#include <shlobj.h>
+#include <share.h>
+#include <atomic>
+#include "speech.h"
+#include "voices.h"
+#include <mutex>
+#include "se_resolve.h"
+#include "vendor/se_api.h"
+#include "vendor/runtime_module.h"
+#include "vendor/se_abi.h"
+#include "vendor/lua_value.h"
+#pragma comment(lib,"shell32.lib")
+#pragma comment(lib,"ole32.lib")
+#pragma comment(lib,"uuid.lib")
+static Byte* seBase;static HINSTANCE module;static std::atomic_flag started=ATOMIC_FLAG_INIT;static SpeechService* service;static FILE* logFile;static std::mutex& LogMutex(){static std::mutex value;return value;}
+static void Log(std::string const&text){std::lock_guard lock(LogMutex());if(logFile){fprintf(logFile,"%llu %s\n",GetTickCount64(),text.c_str());fflush(logFile);}}
+static constexpr char OmniVoiceVersion[] = "1.0.0";
+
+static void ReportStartup(const std::string& message) {
+    const std::string versionedMessage = std::string("v") + OmniVoiceVersion + " " + message;
+    WriteStartupConsole(versionedMessage.c_str());
+    Log(versionedMessage);
+}
+
+template<class T>T& Field(void*p,size_t offset){return *reinterpret_cast<T*>(static_cast<Byte*>(p)+offset);}
+template<class F>F Se(uintptr_t rva){return reinterpret_cast<F>(seBase+rva);}
+struct SeString {union{char const*ptr;char inlineData[16];};uint32_t size,capacity;};struct OptionalInt {int value;bool hasValue;Byte padding[3];};
+static SeString Borrow(char const*t){SeString s{};s.size=uint32_t(strlen(t));if(s.size<=15){memcpy(s.inlineData,t,s.size+1);s.capacity=15;}else{s.ptr=t;s.capacity=s.size;}return s;}
+static TValue* At(void*L,int i){return Se<TValue*(*)(void*,int)>(RVA_Index)(L,i);}
+static int Top(void*L){return int((Field<Byte*>(L,SeAbi::LuaTop)-Field<Byte*>(Field<void*>(L,SeAbi::LuaCallInfo),0))/16)-1;}
+static void SetTop(void*L,int n){Se<void(*)(void*,int)>(RVA_SetTop)(L,n);}
+static void PushText(void*L,std::string const&s){Se<void(*)(void*,char const*)>(RVA_PushString)(L,s.c_str());}
+static void PushInt(void*L,uint64_t n){auto p=Field<TValue*>(L,SeAbi::LuaTop);p->integer=int64_t(n);p->tag=19;Field<TValue*>(L,SeAbi::LuaTop)=p+1;}
+static void PushNil(void*L){auto p=Field<TValue*>(L,SeAbi::LuaTop);p->integer=0;p->tag=0;Field<TValue*>(L,SeAbi::LuaTop)=p+1;}
+static uintptr_t rvaToLString=0;
+static std::string_view String(void*L,int i){size_t length=0;auto text=Se<char const*(*)(void*,int,size_t*)>(rvaToLString)(L,i,&length);if(!text||length>16*1024*1024)throw std::runtime_error("String argument required, at most 16 MiB");return {text,length};}static uint64_t Integer(void*L,int i){auto v=At(L,i);if(v->tag!=19||v->integer<=0)throw std::runtime_error("Positive integer request id required");return uint64_t(v->integer);}
+template<class F>int Safe(void*L,F f){try{return f();}catch(std::exception const&e){PushNil(L);PushText(L,e.what());return 2;}}
+static VoiceStore* voices=nullptr;
+static int Status(void*L){return Safe(L,[&]{PushText(L,service->status().dump());return 1;});}
+static int Speak(void*L){return Safe(L,[&]{PushInt(L,service->speak(Json::parse(String(L,1))));return 1;});}
+static int Poll(void*L){return Safe(L,[&]{uint64_t revision=0;if(Top(L)>=2){auto v=At(L,2);if(v->tag!=19||v->integer<0)throw std::runtime_error("Nonnegative integer revision required");revision=uint64_t(v->integer);}PushText(L,service->poll(Integer(L,1),revision).dump());return 1;});}
+static int Clock(void*L){return Safe(L,[&]{auto c=service->clock(Integer(L,1));auto v=Field<TValue*>(L,SeAbi::LuaTop);v->number=c.position;v->tag=3;Field<TValue*>(L,SeAbi::LuaTop)=v+1;PushText(L,c.state);v=Field<TValue*>(L,SeAbi::LuaTop);v->boolean=c.starved?1:0;v->tag=1;Field<TValue*>(L,SeAbi::LuaTop)=v+1;return 3;});}
+static int PrepareVoices(void*L){return Safe(L,[&]{service->prepare_voices(Json::parse(String(L,1)));return 0;});}
+static int Unload(void*L){return Safe(L,[&]{service->unload();return 0;});}
+static int Configure(void*L){return Safe(L,[&]{auto v=At(L,1);if(v->tag!=1)throw std::runtime_error("Boolean streaming preference required");service->configure(v->boolean!=0);return 0;});}
+static int Cancel(void*L){return Safe(L,[&]{service->cancel(Integer(L,1));return 0;});}
+static int StopAll(void*L){return Safe(L,[&]{service->reset();return 0;});}
+static int Pause(void*L){return Safe(L,[&]{service->pause(Integer(L,1),true);return 0;});}
+static int Resume(void*L){return Safe(L,[&]{service->pause(Integer(L,1),false);return 0;});}
+static int Timeline(void*L){return Safe(L,[&]{PushText(L,service->timeline(Integer(L,1)).dump());return 1;});}
+static int Release(void*L){return Safe(L,[&]{service->release(Integer(L,1));return 0;});}
+static int Voices(void*L){return Safe(L,[&]{PushText(L,voices->list().dump());return 1;});}
+static int InstallVoice(void*L){return Safe(L,[&]{auto name=String(L,1),bytes=String(L,2);PushInt(L,voices->install(std::string(name),{reinterpret_cast<uint8_t const*>(bytes.data()),bytes.size()}));return 1;});}
+static int PollVoice(void*L){return Safe(L,[&]{PushText(L,voices->poll(Integer(L,1)).dump());return 1;});}
+static int CancelVoiceSetup(void*L){return Safe(L,[&]{voices->reset();return 0;});}
+static bool useScriptBuffer;
+static OptionalInt Load(void*state,char const*text){
+ if (useScriptBuffer) {
+    struct ScriptBuffer { const char* data; size_t size; };
+    constexpr char label[] = "NativeOmniVoiceBindings";
+    ScriptBuffer code{text, strlen(text)}, name{label, sizeof(label)-1};
+    OptionalInt result{};
+    Se<OptionalInt*(*)(void*, OptionalInt*, const ScriptBuffer*, const ScriptBuffer*, int)>(RVA_LoadScript)(
+        state, &result, &code, &name, 0);
+    return result;
+ }
+ auto code=Borrow(text),name=Borrow("NativeOmniVoiceBindings");OptionalInt ret{};Se<OptionalInt*(*)(void*,OptionalInt*,SeString const*,SeString const*,int)>(RVA_LoadScript)(state,&ret,&code,&name,0);return ret;}
+static void Bind(void*L,char const*n,int(*fn)(void*)){PushText(L,n);Se<void(*)(void*,int(*)(void*),int)>(RVA_PushClosure)(L,fn,0);Se<void(*)(void*,int)>(RVA_SetTable)(L,-3);}
+static void InitializeState(lua_State* L){service->reset();voices->reset();void* state=Field<void*>(reinterpret_cast<Byte*>(L)-2*sizeof(void*),0);int top=Top(L);if(!Se<int(*)(void*,int)>(RVA_CheckStack)(L,64)){throw std::runtime_error("Failed to reserve Lua binding stack");}try{auto r=Load(state,"local a={};rawset(Ext,'OmniVoice',a);return a");if(!r.hasValue||r.value!=1)throw std::runtime_error("Cannot create native API table");Bind(L,"Status",Status);Bind(L,"Speak",Speak);Bind(L,"Poll",Poll);Bind(L,"Clock",Clock);Bind(L,"Configure",Configure);Bind(L,"Unload",Unload);Bind(L,"PrepareVoices",PrepareVoices);Bind(L,"Cancel",Cancel);Bind(L,"StopAll",StopAll);Bind(L,"Pause",Pause);Bind(L,"Resume",Resume);Bind(L,"Release",Release);Bind(L,"Timeline",Timeline);Bind(L,"Voices",Voices);Bind(L,"InstallVoice",InstallVoice);Bind(L,"PollVoice",PollVoice);Bind(L,"CancelVoiceSetup",CancelVoiceSetup);auto cleanup=Load(state,"Ext.Events.Shutdown:Subscribe(function() Ext.OmniVoice.StopAll() end); Ext.Events.GameStateChanged:Subscribe(function(e) if tostring(e.ToState) == \"UnloadLevel\" or tostring(e.ToState) == \"Disconnect\" then Ext.OmniVoice.StopAll() end end)");if(!cleanup.hasValue)throw std::runtime_error("Cannot register speech cleanup handlers");ReportStartup("LOADED: Client OmniVoice API initialized");}catch(...){SetTop(L,top);throw;}SetTop(L,top);}
+#include "se_native_lifecycle.h"
+static void Start(){HMODULE pinned{};if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(&Start),&pinned))throw std::runtime_error("Cannot pin process-lifetime native module");PWSTR appData=nullptr;if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_DEFAULT,nullptr,&appData)))throw std::runtime_error("LocalAppData unavailable");std::filesystem::path root=std::filesystem::path(appData)/"Larian Studios"/"Baldur's Gate 3"/"Script Extender";CoTaskMemFree(appData);std::filesystem::create_directories(root);logFile=_wfsopen((root/"MazzleNativeOmniVoice.log").c_str(),L"w",_SH_DENYNO);auto nativeMods=std::filesystem::path(RuntimeModule::ModulePath(module)).parent_path();
+ auto assets=nativeMods/"MazzleOmniVoice";
+ RuntimeModule::Finder finder;bool ambiguous=false;auto candidate=RuntimeModule::WaitForModule(finder,ambiguous,[]{Sleep(100);});if(ambiguous)throw std::runtime_error("Multiple standalone Script Extender modules found; no hooks installed");if(!candidate.module)throw std::runtime_error("Script Extender module unavailable after 60 seconds at deferred SDL startup; no hooks installed");auto resolved=ResolveSe(candidate.path);seBase=reinterpret_cast<Byte*>(candidate.module);auto dos=reinterpret_cast<IMAGE_DOS_HEADER*>(seBase);auto nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(seBase+dos->e_lfanew);if(nt->FileHeader.TimeDateStamp!=resolved.timestamp||nt->OptionalHeader.SizeOfImage!=resolved.imageSize)throw std::runtime_error("Loaded SE image differs from resolved file");using namespace RuntimeResolver;
+ useScriptBuffer=resolved.scriptBuffer; rvaToLString=resolved.rva[Slot(Id::ToLString)];RVA_LoadScript=resolved.rva[Slot(Id::LoadScript)];RVA_SetTop=resolved.rva[Slot(Id::SetTop)];RVA_Index=resolved.rva[Slot(Id::Index)];RVA_PushString=resolved.rva[Slot(Id::PushString)];RVA_PushClosure=resolved.rva[Slot(Id::PushClosure)];RVA_SetTable=resolved.rva[Slot(Id::SetTable)];RVA_CheckStack=resolved.rva[Slot(Id::CheckStack)];
+ auto data=root/"Mazzle_Lib"/"ScriptExtender"/"omnivoice";
+ voices=new VoiceStore(data/"voices",assets);
+ auto exe=std::filesystem::path(RuntimeModule::ModulePath(nullptr));
+ auto gameData=exe.is_absolute()?exe.parent_path().parent_path()/"Data":std::filesystem::path{};
+ service=new SpeechService(assets,data,gameData);
+ AttachNativeAPI(candidate.module);
+ Log("Native OmniVoice initialized");
+
+}
+static void InitializeDeferred(){if(started.test_and_set())return;try{Start();}catch(std::exception const&e){ReportStartup(std::string("FAILED: ")+e.what());OutputDebugStringA(e.what());}}
+extern "C" __declspec(dllexport) void Init(){DeferredStartup::Schedule(InitializeDeferred);}
+BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){module=instance;DisableThreadLibraryCalls(instance);}return TRUE;}
