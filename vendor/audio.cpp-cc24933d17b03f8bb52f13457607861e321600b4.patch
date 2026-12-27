@@ -1,0 +1,239 @@
+diff --git a/include/engine/models/omnivoice/session.h b/include/engine/models/omnivoice/session.h
+index bcda64c..afd6413 100644
+--- a/include/engine/models/omnivoice/session.h
++++ b/include/engine/models/omnivoice/session.h
+@@ -110,7 +110,9 @@ private:
+     OmniVoiceQwen3DiffusionRuntime generator_;
+     OmniVoicePostprocessor postprocessor_;
+     SessionDefaults session_defaults_;
+-    std::optional<ReferencePromptCacheEntry> reference_prompt_cache_;
++    std::string token_cache_directory_;
++    std::string token_cache_identity_;
++    std::vector<ReferencePromptCacheEntry> reference_prompt_cache_;
+     std::optional<OmniVoiceRequest> stream_request_;
+     std::vector<std::string> stream_text_chunks_;
+     std::optional<OmniVoiceAudioTokens> stream_first_chunk_reference_;
+diff --git a/src/models/omnivoice/generator.cpp b/src/models/omnivoice/generator.cpp
+index 14f2ab8..1e57c8f 100644
+--- a/src/models/omnivoice/generator.cpp
++++ b/src/models/omnivoice/generator.cpp
+@@ -1131,7 +1131,7 @@ public:
+     // Packed graphs have one segment per sequence, so they fit only the exact
+     // lengths they were built for; unpacked graphs pad to the longest ones.
+     bool matches(const Qwen3DiffusionWeightsRuntime & runtime, const std::vector<GraphItemShape> & items) const override {
+-        if (runtime_.get() != &runtime) {
++        if (!ready_ || runtime_.get() != &runtime) {
+             return false;
+         }
+         if (packed_cfg_) {
+@@ -1149,7 +1149,9 @@ public:
+         }
+         const GraphCapacity capacity(items);
+         const auto clear_start = Clock::now();
+-        clear_graph();
++        // ggml_gallocr_reserve re-plans for the exact new shape and grows its
++        // buffers only when necessary. Avoid a Vulkan free/allocation per line.
++        clear_graph(runtime_->backend_type() == core::BackendType::Vulkan);
+         const auto clear_end = Clock::now();
+         rebuild_clear_ms_ = engine::debug::elapsed_ms(clear_start, clear_end);
+         items_ = items;
+@@ -1330,6 +1332,21 @@ public:
+             ggml_build_forward_expand(graph_, best_tokens_);
+             ggml_build_forward_expand(graph_, best_log_probs_);
+         }
++        // FlashAttention support depends on the device and tensor layout.
++        // Check the actual nodes before allocation, then use the same 32-step
++        // generator with standard attention if Vulkan cannot execute them.
++        if (f16_attention && runtime_->backend_type() == core::BackendType::Vulkan) {
++            for (int i = 0; i < ggml_graph_n_nodes(graph_); ++i) {
++                const auto * node = ggml_graph_node(graph_, i);
++                if (node->op == GGML_OP_FLASH_ATTN_EXT &&
++                    !ggml_backend_supports_op(runtime_->backend(), node)) {
++                    engine::debug::trace_log_scalar("omnivoice.flash_attention_fallback", 1);
++                    perf_mode_ = OmniVoiceGeneratorPerfMode::Standard;
++                    rebuild(items);
++                    return;
++                }
++            }
++        }
+         const auto build_end = Clock::now();
+         rebuild_build_ms_ = engine::debug::elapsed_ms(build_start, build_end);
+ 
+@@ -1338,7 +1355,9 @@ public:
+         if (input_buffer_ == nullptr) {
+             throw std::runtime_error("failed to allocate OmniVoice generator input buffer");
+         }
+-        gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_->backend()));
++        if (!gallocr_) {
++            gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_->backend()));
++        }
+         if (gallocr_ == nullptr ||
+             !ggml_gallocr_reserve(gallocr_, graph_) ||
+             !ggml_gallocr_alloc_graph(gallocr_, graph_)) {
+@@ -1367,6 +1386,7 @@ public:
+         best_log_probs_host_.clear();
+         const auto init_end = Clock::now();
+         rebuild_init_ms_ = engine::debug::elapsed_ms(init_start, init_end);
++        ready_ = true;
+     }
+ 
+     void prepare_request(const std::vector<PackedInputs> & inputs, const std::vector<float> & guidance_scales) override {
+@@ -1503,12 +1523,14 @@ private:
+         }
+     }
+ 
+-    void clear_graph() {
++    bool ready_ = false;
++    void clear_graph(bool keep_workspace = false) {
++        ready_ = false;
+         if (graph_ != nullptr) {
+             engine::core::release_backend_graph_resources(runtime_->backend(), graph_);
+             graph_ = nullptr;
+         }
+-        if (gallocr_ != nullptr) {
++        if (!keep_workspace && gallocr_ != nullptr) {
+             ggml_gallocr_free(gallocr_);
+             gallocr_ = nullptr;
+         }
+diff --git a/src/models/omnivoice/session.cpp b/src/models/omnivoice/session.cpp
+index 466f22c..2cc681b 100644
+--- a/src/models/omnivoice/session.cpp
++++ b/src/models/omnivoice/session.cpp
+@@ -7,6 +7,9 @@
+ #include "engine/framework/text/chunking.h"
+ #include "engine/framework/text/codepoints.h"
+ 
++#include "engine/framework/io/disk_cache.h"
++#include "engine/framework/io/sha256.h"
++#include <algorithm>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdint>
+@@ -347,6 +350,9 @@ OmniVoiceSession::OmniVoiceSession(
+     if (task_.mode != runtime::RunMode::Offline && task_.mode != runtime::RunMode::Streaming) {
+         throw std::runtime_error("OmniVoice only supports offline and streaming sessions");
+     }
++    // Opt in only when the caller supplies both a local directory and model identity.
++    token_cache_directory_ = runtime::find_option(options.options, {"omnivoice.token_cache_directory"}).value_or("");
++    token_cache_identity_ = runtime::find_option(options.options, {"omnivoice.token_cache_identity"}).value_or("");
+     assets_->model_weights->release_storage();
+     assets_->audio_tokenizer_weights->release_storage();
+ }
+@@ -365,7 +371,8 @@ runtime::RunMode OmniVoiceSession::run_mode() const {
+ 
+ void OmniVoiceSession::prepare(const runtime::SessionPreparationRequest & request) {
+     session_defaults_ = {};
+-    reference_prompt_cache_.reset();
++    // The C API calls prepare() for every request. Keep the session's
++    // content-keyed token cache across prepares, never its request defaults.
+     if (request.text.has_value()) {
+         session_defaults_.text = request.text;
+     }
+@@ -459,6 +466,10 @@ runtime::TaskResult OmniVoiceSession::run(const runtime::TaskRequest & request)
+         engine::debug::timing_log_scalar("omnivoice.generator.forward_ms", generated_tokens.forward_ms);
+         engine::debug::timing_log_scalar("omnivoice.generator.upload_ms", generated_tokens.upload_ms);
+         engine::debug::timing_log_scalar("omnivoice.generator.compute_ms", generated_tokens.compute_ms);
++        engine::debug::timing_log_scalar("omnivoice.rebuild.clear_ms", generator_.last_stats().rebuild_clear_ms);
++        engine::debug::timing_log_scalar("omnivoice.rebuild.build_ms", generator_.last_stats().rebuild_build_ms);
++        engine::debug::timing_log_scalar("omnivoice.rebuild.alloc_ms", generator_.last_stats().rebuild_alloc_ms);
++        engine::debug::timing_log_scalar("omnivoice.rebuild.init_ms", generator_.last_stats().rebuild_init_ms);
+         engine::debug::timing_log_scalar("omnivoice.generator.readback_ms", generated_tokens.readback_ms);
+         engine::debug::timing_log_scalar("omnivoice.generator.scoring_ms", generated_tokens.scoring_ms);
+         engine::debug::timing_log_scalar("omnivoice.generator.update_ms", generated_tokens.update_ms);
+@@ -975,14 +986,17 @@ OmniVoiceAudioTokens OmniVoiceSession::resolve_reference_audio_tokens(
+     bool reference_text_provided) {
+     const uint64_t sample_count = static_cast<uint64_t>(audio.samples.size());
+     const uint64_t sample_hash = hash_audio_samples(audio);
+-    const bool cache_hit = reference_prompt_cache_.has_value() &&
+-        reference_prompt_cache_->preprocess_prompt == preprocess_prompt &&
+-        reference_prompt_cache_->reference_text_provided == reference_text_provided &&
+-        reference_prompt_cache_->sample_rate == audio.sample_rate &&
+-        reference_prompt_cache_->channels == audio.channels &&
+-        reference_prompt_cache_->sample_count == sample_count &&
+-        reference_prompt_cache_->sample_hash == sample_hash;
+-    if (!cache_hit) {
++    // Alternating speakers used to rerun the encoder on every line.
++    auto& entries = reference_prompt_cache_;
++    const auto hit = std::find_if(entries.begin(), entries.end(), [&](const auto& e) {
++        return e.preprocess_prompt == preprocess_prompt &&
++            e.reference_text_provided == reference_text_provided &&
++            e.sample_rate == audio.sample_rate && e.channels == audio.channels &&
++            e.sample_count == sample_count && e.sample_hash == sample_hash;
++    });
++    if (hit != entries.end()) {
++        std::rotate(hit, hit + 1, entries.end());
++    } else {
+         const OmniVoiceReferenceAudioOptions reference_options = {
+             preprocess_prompt,
+             reference_text_provided,
+@@ -994,10 +1008,67 @@ OmniVoiceAudioTokens OmniVoiceSession::resolve_reference_audio_tokens(
+         entry.channels = audio.channels;
+         entry.sample_count = sample_count;
+         entry.sample_hash = sample_hash;
+-        entry.tokens = audio_tokenizer_.encode_reference_audio(audio, reference_options);
+-        reference_prompt_cache_ = std::move(entry);
++        const auto start = Clock::now();
++        std::optional<engine::io::DiskCache> disk;
++        std::string key;
++        const auto books = assets_->config.num_audio_codebook;
++        const auto vocab = assets_->config.audio_tokenizer.codebook_size;
++        // v1: native float RMS followed by frame-major int32 IDs. The host
++        // pins the codec/model; include every input to prompt preprocessing.
++        if (!token_cache_directory_.empty() && !token_cache_identity_.empty() && books > 0 && vocab > 0) {
++            try {
++                engine::io::Sha256 digest;
++                digest.update(std::string_view(reinterpret_cast<const char *>(audio.samples.data()),
++                                               audio.samples.size() * sizeof(float)));
++                key = "ov1:" + token_cache_identity_ + ":" + std::to_string(audio.sample_rate) + ":" +
++                      std::to_string(audio.channels) + ":" + std::to_string(preprocess_prompt) + ":" +
++                      std::to_string(reference_text_provided) + ":" + std::to_string(books) + ":" +
++                      std::to_string(vocab) + ":" + digest.hex();
++                disk.emplace(engine::io::DiskCacheConfig{
++                    std::filesystem::u8path(token_cache_directory_), 256, 16ull * 1024 * 1024});
++                const auto data = disk->get(key);
++                if (data && data->size() > sizeof(float) && data->size() <= 256 * 1024 &&
++                    (data->size() - sizeof(float)) % (sizeof(int32_t) * books) == 0) {
++                    OmniVoiceAudioTokens cached;
++                    const size_t bytes = data->size() - sizeof(float);
++                    cached.codebooks = books;
++                    cached.token_ids.resize(bytes / sizeof(int32_t));
++                    cached.frames = cached.token_ids.size() / books;
++                    std::memcpy(&cached.reference_rms, data->data(), sizeof(float));
++                    std::memcpy(cached.token_ids.data(), data->data() + sizeof(float), bytes);
++                    if (std::isfinite(cached.reference_rms) && cached.reference_rms >= 0 &&
++                        std::all_of(cached.token_ids.begin(), cached.token_ids.end(),
++                                    [vocab](int32_t id) { return id >= 0 && id < vocab; })) {
++                        entry.tokens = std::move(cached);
++                    }
++                }
++            } catch (const std::exception &) {
++                engine::debug::timing_log_scalar("omnivoice.reference.cache_read_error", 1);
++            }
++        }
++        if (entry.tokens.token_ids.empty()) {
++            entry.tokens = audio_tokenizer_.encode_reference_audio(audio, reference_options);
++            engine::debug::timing_log_scalar("omnivoice.reference.miss_ms",
++                engine::debug::elapsed_ms(start, Clock::now()));
++            if (disk && entry.tokens.codebooks == books && entry.tokens.frames > 0) {
++                try {
++                    const size_t bytes = entry.tokens.token_ids.size() * sizeof(int32_t);
++                    std::vector<std::byte> data(sizeof(float) + bytes);
++                    std::memcpy(data.data(), &entry.tokens.reference_rms, sizeof(float));
++                    std::memcpy(data.data() + sizeof(float), entry.tokens.token_ids.data(), bytes);
++                    disk->put(key, data);
++                } catch (const std::exception &) {
++                    engine::debug::timing_log_scalar("omnivoice.reference.cache_write_error", 1);
++                }
++            }
++        } else {
++            engine::debug::timing_log_scalar("omnivoice.reference.disk_hit_ms",
++                engine::debug::elapsed_ms(start, Clock::now()));
++        }
++        if (entries.size() >= (mem_saver_ ? 1u : 16u)) entries.erase(entries.begin());
++        entries.push_back(std::move(entry));
+     }
+-    return reference_prompt_cache_->tokens;
++    return entries.back().tokens;
+ }
+ 
+ std::vector<std::string> OmniVoiceSession::plan_text_chunks(
