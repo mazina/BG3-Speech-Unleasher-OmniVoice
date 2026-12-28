@@ -11,6 +11,7 @@
 #include <thread>
 #include <cmath>
 #include "speech.h"
+#include "vulkan_gpu.h"
 #include "native_audio.h"
 #include "cancel.h"
 #include "omni_tts.h"
@@ -140,6 +141,7 @@ struct SpeechService::Impl {
      job->request={{"voice",voiceQueue.front()}};voiceQueue.pop_front();backgroundJob=job;
     }else continue;
     if(job->cancelled)continue;job->state="preparing";stream=job->id==0?preferredStream:job->streaming;}
+   SpeechGpu::BeginJob();
    synthesisCancelled=&job->cancelled;
    try {
     if(!tts){
@@ -225,15 +227,16 @@ struct SpeechService::Impl {
     }
     prepareFull(job,std::move(audio.samples),audio.sample_rate);
    }catch(std::exception const&e){
+    const auto error=SpeechGpu::Failure(e);
     if(job->background){
      std::lock_guard lock(mutex);
      if(job->cancelled){if(job->backgroundEpoch==backgroundEpoch&&!stopping)voiceQueue.push_front(job->request.at("voice").get<std::string>());}
-     else {++voiceFailed;voiceError=e.what();}
+     else {++voiceFailed;voiceError=error;}
      backgroundJob.reset();synthesisCancelled=nullptr;
-     if(state!="ready"){tts.reset();clearVoiceMemory();decoderMode.clear();state="failed";detail=e.what();voiceQueue.clear();}
+     if(state!="ready"){tts.reset();clearVoiceMemory();decoderMode.clear();state="failed";detail=error;voiceQueue.clear();}
      continue;
     }
-    std::lock_guard lock(mutex);job->state=job->cancelled?"cancelled":"failed";if(!job->cancelled)job->error=e.what();if(state!="ready"){tts.reset();clearVoiceMemory();decoderMode.clear();state="failed";detail=e.what();}}
+    std::lock_guard lock(mutex);job->state=job->cancelled?"cancelled":"failed";if(!job->cancelled)job->error=error;if(state!="ready"){tts.reset();clearVoiceMemory();decoderMode.clear();state="failed";detail=error;}}
    synthesisCancelled=nullptr;
   }
   tts.reset();if(SUCCEEDED(com))CoUninitialize();
@@ -311,7 +314,9 @@ void SpeechService::configure(bool stream){
  if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING))throw std::runtime_error("Cannot replace decoder preference");
  impl->preferredStream=stream;impl->warmupPending=true;impl->cv.notify_all();
 }
-Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;return {{"api_version",4},{"unload_pending",impl->unloadPending},{"capable",impl->capabilityReason.empty() && !impl->deviceLost},{"reason",impl->deviceLost ? impl->detail : impl->capabilityReason},{"full_line_lookahead",true},{"optional_stream_audio_file",true},{"cinematic_wem",!impl->gameData.empty()},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"startup_ms",impl->startupStages},{"reference_cached",impl->referenceCached},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding},{"voice_preparation",{
+Json SpeechService::status(){std::lock_guard lock(impl->mutex);impl->refreshFull();size_t outstanding=0;for(auto const&[id,j]:impl->jobs)if(!Terminal(j->state))++outstanding;
+ const auto& gpu=*SpeechGpu::selected.load();
+ return {{"gpu_index",gpu.index},{"gpu_name",gpu.name},{"gpu_selection",gpu.source},{"api_version",4},{"unload_pending",impl->unloadPending},{"capable",impl->capabilityReason.empty() && !impl->deviceLost},{"reason",impl->deviceLost ? impl->detail : impl->capabilityReason},{"full_line_lookahead",true},{"optional_stream_audio_file",true},{"cinematic_wem",!impl->gameData.empty()},{"state",impl->state},{"detail",impl->detail},{"backend",BackendName},{"variant",impl->modelVariant},{"threads",2},{"startup_ms",impl->startupStages},{"reference_cached",impl->referenceCached},{"warmup_ms",impl->warmupMs},{"model_load_ms",impl->modelLoadMs},{"warmup_phase",impl->warmupPhase},{"decoder_mode",impl->decoderMode},{"preferred_stream",impl->preferredStream},{"decoder_prepare_ms",impl->decoderPrepareMs},{"outstanding",outstanding},{"voice_preparation",{
  {"supported",true},
  {"pending",impl->voiceQueue.size()},{"active",bool(impl->backgroundJob)},{"completed",impl->voicePrepared},{"failed",impl->voiceFailed},{"disk_hits",impl->voiceDiskHits},{"detail",impl->voiceError}}}};}
 void SpeechService::cancel(uint64_t id){std::lock_guard lock(impl->mutex);impl->refreshFull();auto it=impl->jobs.find(id);if(it!=impl->jobs.end()&&!Terminal(it->second->state)){it->second->cancelled=true;if(it->second->state=="queued")it->second->state="cancelled";}impl->queue.erase(std::remove_if(impl->queue.begin(),impl->queue.end(),[](auto const&j){return j->cancelled.load();}),impl->queue.end());impl->refreshFull();impl->cv.notify_all();}

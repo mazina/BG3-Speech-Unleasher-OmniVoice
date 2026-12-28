@@ -1,3 +1,72 @@
+diff --git a/external/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/external/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 699c585..969a50d 100644
+--- a/external/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/external/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -14396,6 +14396,24 @@ static const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t
+     return ctx->name.c_str();
+ }
+ 
++// A failed GGML allocation normally returns nullptr. Preserve its Vulkan
++// result on the calling thread, without changing GGML's retry behavior.
++struct MazzleBufferFailure {
++    int code;
++    size_t size;
++    char message[384];
++};
++static thread_local MazzleBufferFailure mazzleBufferFailure{};
++extern "C" __declspec(dllexport) int MazzleVkTakeFailure(size_t* size, char* message) noexcept {
++    const int code = mazzleBufferFailure.code;
++    if (code && size && message) {
++        *size = mazzleBufferFailure.size;
++        memcpy(message, mazzleBufferFailure.message, sizeof(mazzleBufferFailure.message));
++    }
++    mazzleBufferFailure.code = 0;
++    return code;
++}
++
+ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+     VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
+     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+@@ -14404,6 +14422,9 @@ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backe
+     try {
+         dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
+     } catch (const vk::SystemError& e) {
++        mazzleBufferFailure.code = e.code().value();
++        mazzleBufferFailure.size = size;
++        snprintf(mazzleBufferFailure.message, sizeof(mazzleBufferFailure.message), "%s", e.what());
+         return nullptr;
+     }
+ 
+@@ -16022,6 +16043,29 @@ int ggml_backend_vk_get_device_count() {
+     return ggml_vk_get_device_count();
+ }
+ 
++// Read the exact device table used by ggml_backend_vk_init, after GGML's
++// filtering, duplicate removal and GGML_VK_VISIBLE_DEVICES remapping.
++extern "C" __declspec(dllexport) int MazzleVkDeviceInfo(int index, uint8_t* luid, char* name) noexcept {
++    try {
++        const int count = ggml_backend_vk_get_device_count();
++        if (index < 0) return count;
++        if (index >= count || !luid || !name) return -1;
++        const auto devices = vk_instance.instance.enumeratePhysicalDevices();
++        const auto physical = vk_instance.device_indices.at(index);
++        vk::PhysicalDeviceIDProperties id{};
++        vk::PhysicalDeviceProperties2 props{};
++        props.pNext = &id;
++        devices.at(physical).getProperties2(&props);
++        memcpy(name, props.properties.deviceName.data(), VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
++        name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE-1] = 0;
++        if (!id.deviceLUIDValid) return 0;
++        memcpy(luid, id.deviceLUID.data(), VK_LUID_SIZE);
++        return 1;
++    } catch (...) {
++        return -1;
++    }
++}
++
+ void ggml_backend_vk_get_device_description(int device, char * description, size_t description_size) {
+     GGML_ASSERT(device < (int) vk_instance.device_indices.size());
+     int dev_idx = vk_instance.device_indices[device];
 diff --git a/include/engine/models/omnivoice/session.h b/include/engine/models/omnivoice/session.h
 index bcda64c..afd6413 100644
 --- a/include/engine/models/omnivoice/session.h

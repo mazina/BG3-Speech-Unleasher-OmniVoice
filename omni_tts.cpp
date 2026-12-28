@@ -6,6 +6,7 @@
 #include "reference_hash.h"
 #include "whisper.h"
 #include "vendor/audiocpp.h"
+#include "vulkan_gpu.h"
 
 namespace mazzle {
 namespace fs=std::filesystem;
@@ -102,7 +103,10 @@ struct OmniTTS::Engine {
         if(progress) progress("reading model");
         check(model_load(reg,(root/modelFile).string().c_str(),&cfg,nullptr,&weights));
         model.reset(weights);
-        audiocpp_backend_config backend{"vulkan",0,4};
+        // Older audio.cpp bundles only support our original default selection.
+        auto devices = reinterpret_cast<SpeechGpu::DeviceInfo>(GetProcAddress(module, "MazzleVkDeviceInfo"));
+        auto failure = reinterpret_cast<SpeechGpu::TakeFailure>(GetProcAddress(module, "MazzleVkTakeFailure"));
+        audiocpp_backend_config backend{"vulkan",SpeechGpu::Index(devices,failure),4};
         audiocpp_session* instance=nullptr;
         std::unique_ptr<audiocpp_options,decltype(options_free)> options(options_create(),options_free);
         if (!options) throw std::bad_alloc();
