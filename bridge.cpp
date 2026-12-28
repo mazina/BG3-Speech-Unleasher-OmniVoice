@@ -5,6 +5,7 @@
 #include <share.h>
 #include <atomic>
 #include "speech.h"
+#include "speech_gpu.h"
 #include "voices.h"
 #include <mutex>
 #include "se_resolve.h"
@@ -17,7 +18,7 @@
 #pragma comment(lib,"uuid.lib")
 static Byte* seBase;static HINSTANCE module;static std::atomic_flag started=ATOMIC_FLAG_INIT;static SpeechService* service;static FILE* logFile;static std::mutex& LogMutex(){static std::mutex value;return value;}
 static void Log(std::string const&text){std::lock_guard lock(LogMutex());if(logFile){fprintf(logFile,"%llu %s\n",GetTickCount64(),text.c_str());fflush(logFile);}}
-static constexpr char OmniVoiceVersion[] = "1.0.0";
+static constexpr char OmniVoiceVersion[] = "1.0.1";
 
 static void ReportStartup(const std::string& message) {
     const std::string versionedMessage = std::string("v") + OmniVoiceVersion + " " + message;
@@ -70,6 +71,7 @@ static void Start(){HMODULE pinned{};if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX
  voices=new VoiceStore(data/"voices",assets);
  auto exe=std::filesystem::path(RuntimeModule::ModulePath(nullptr));
  auto gameData=exe.is_absolute()?exe.parent_path().parent_path()/"Data":std::filesystem::path{};
+ SpeechGpu::logger=Log;
  service=new SpeechService(assets,data,gameData);
  InstallClientInitializeHook(slot,expected,InitializeState,nextInitialize);
  Log("Native OmniVoice client hook installed");

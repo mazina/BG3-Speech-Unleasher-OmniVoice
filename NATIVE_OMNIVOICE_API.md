@@ -23,3 +23,9 @@ Use `ML_Speech_GetBackends().omnivoice` to check availability and readiness. Pas
 ## Model lifetime
 
 `Unload()` queues asynchronous model release on the synthesis worker. It clears pending background voice preparation and warmup. Accepted speech finishes synthesis and retains playback, clocks and held audio until normal release. Disk caches and streaming preferences survive. `Status().unload_pending` in the decoded JSON remains true through teardown, including the `unloading` state. Once idle, `Configure(stream)` or a new speech request can reload the model. Calling Configure during teardown requests a reload. Older API v4 builds may omit Unload and the status field.
+
+## Vulkan device status
+
+After first model selection, `Status()` reports `gpu_index` (the GGML Vulkan index), `gpu_name` and `gpu_selection`. Before selection the index is -1 and the method is `uninitialized`. The method is `single_gpu` for a single visible device. With several devices, the worker matches Windows adapter LUIDs using BG3 process 3D activity (`bg3_3d_time`), then process memory use (`process_memory`), Windows preference (`high_performance`), or the first visible Vulkan device (`vulkan_default`). The selection persists across model unloads. An older `audiocpp.dll` reports `legacy_runtime` and keeps Vulkan index 0.
+
+Memory-related worker failures include the reported allocation type, original error, selected GPU, local process usage/budget and available commit when available. The native log and normal failure details carry this information. Device loss with at least 95% of the local budget in use is flagged as possible GPU memory pressure. A device allocation failure alone does not prove that physical VRAM was exhausted.
