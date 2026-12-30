@@ -16,6 +16,7 @@ public:
  void unload();
  void prepare_voices(Json const& request);
  Json status();
+ Json diagnostics();
  Json timeline(uint64_t id);
  void release(uint64_t id);
  void cancel(uint64_t id);

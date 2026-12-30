@@ -11,6 +11,8 @@
 #include <cwchar>
 
 #include "speech_gpu.h"
+#include "native_diagnostics.h"
+#include <string_view>
 #include <stdexcept>
 #include <cstdint>
 #include <cstring>
@@ -216,7 +218,39 @@ inline std::string Diagnosis(Kind k, const Memory& mem) {
     }
 }
 
-inline std::string Failure(const std::exception& e, bool lost=false) {
+inline NativeDiagnostics::Failure Evidence(Kind kind, const char* stage, std::string_view text) {
+    switch (kind) {
+    case Kind::Device: return {stage,"DEVICE_ALLOCATION"};
+    case Kind::Host: return {stage,"HOST_ALLOCATION"};
+    case Kind::Lost: return {stage,"DEVICE_LOST"};
+    case Kind::Limit: return {stage,"BUFFER_LIMIT"};
+    case Kind::Allocation: return {stage,"ALLOCATION"};
+    case Kind::UnknownMemory: return {stage,"OUT_OF_MEMORY"};
+    default: break;
+    }
+    if (text.starts_with("No compatible Vulkan")) return {stage,"NO_GPU"};
+    if (text.starts_with("Incompatible audio.cpp")) return {stage,"RUNTIME_VERSION","audiocpp.dll"};
+    if (text.starts_with("Could not load OmniVoice runtime")) return {stage,"RUNTIME_LOAD","audiocpp.dll"};
+    if (text.starts_with("Windows audio error") || text.starts_with("Native audio"))
+        return {"playback","AUDIO_DEVICE"};
+    // Model weights can contain "reference" in their names before a WAV is ever opened.
+    if (text.starts_with("Invalid Turbo reference filter "))
+        return {stage,"INVALID_ASSET","chatterbox-s3gen.gguf"};
+    if (text.starts_with("Cannot load Turbo decoder reference weights"))
+        return {stage,"MODEL","chatterbox-s3gen.gguf"};
+    if (text.starts_with("Incompatible Chatterbox Turbo language model") ||
+        text.starts_with("Missing Turbo voice encoder weights"))
+        return {stage,"INVALID_ASSET","chatterbox-t3-turbo.gguf"};
+    if (text.starts_with("Unable to load the reference transcriber"))
+        return {stage,"MODEL","ggml-base.en.bin"};
+    if (std::string_view(stage) == "model_load") return {stage,"MODEL"};
+    if (std::string_view(stage) == "voice_prepare") return {stage,"REFERENCE"};
+    if (text.starts_with("Cannot load") || text.starts_with("Unable to load")) return {stage,"MODEL"};
+    return {stage,"SPEECH"};
+}
+
+inline std::string Failure(const std::exception& e, bool lost=false,
+                           const char* stage="synthesis", bool cancelled=false) {
     // Preserve the engine exception even if memory for diagnostics is limited.
     try {
         char original[384]{};
@@ -233,9 +267,22 @@ inline std::string Failure(const std::exception& e, bool lost=false) {
             if (code==-1) text+=" (VK_ERROR_OUT_OF_HOST_MEMORY)";
             text+="\nBuffer request: "+std::to_string(size)+" bytes";
         }
-        if (kind==Kind::Other) return text;
         const auto& gpu=*selected.load();
-        auto mem=Snapshot(gpu);
+        auto mem=kind==Kind::Other ? Memory{} : Snapshot(gpu);
+        if (!cancelled || kind==Kind::Lost) {
+            auto f=Evidence(kind,stage,text);
+            // OmniVoice caches the library handle (including a failed load) for the process.
+            const std::string_view failureCode(f.code);
+            f.restart=kind==Kind::Lost || failureCode=="RUNTIME_LOAD" || failureCode=="RUNTIME_VERSION";
+            f.used=mem.used;
+            f.budget=mem.budget;
+            f.commitKnown=mem.commitKnown;
+            f.commitFree=mem.commitFree;
+            f.request=size;
+            f.vkResult=code;
+            NativeDiagnostics::worker.record(f);
+        }
+        if (kind==Kind::Other) return text;
         std::string detail=Diagnosis(kind,mem);
         detail+="\nVulkan device "+std::to_string(gpu.index)+" "+gpu.name+" ("+gpu.source+")";
         detail+="\nGPU local usage/budget (process): ";

@@ -29,3 +29,26 @@ Use `ML_Speech_GetBackends().omnivoice` to check availability and readiness. Pas
 After first model selection, `Status()` reports `gpu_index` (the GGML Vulkan index), `gpu_name` and `gpu_selection`. Before selection the index is -1 and the method is `uninitialized`. The method is `single_gpu` for a single visible device. With several devices, the worker matches Windows adapter LUIDs using BG3 process 3D activity (`bg3_3d_time`), then process memory use (`process_memory`), Windows preference (`high_performance`), or the first visible Vulkan device (`vulkan_default`). The selection persists across model unloads. An older `audiocpp.dll` reports `legacy_runtime` and keeps Vulkan index 0.
 
 Memory-related worker failures include the reported allocation type, original error, selected GPU, local process usage/budget and available commit when available. The native log and normal failure details carry this information. Device loss with at least 95% of the local budget in use is flagged as possible GPU memory pressure. A device allocation failure alone does not prove that physical VRAM was exhausted.
+
+## Optional native diagnostics
+
+Client Lua can check for `Ext.OmniVoice.Diagnostics` and call it with no arguments.
+It returns a JSON string or `nil, error`. Earlier releases omit this method.
+Read it when opening a support report. It does not start a model or request audio.
+
+Schema 1 includes `schema`, `version`, `se_target` and `state`. The boolean
+`capable` reports whether the provider can accept work. The speech API remains v4.
+
+After device selection, `gpu_index`, `gpu_name`, `gpu_selection` and
+`gpu_luid` are available when known. Compare only the 16-digit hexadecimal LUID
+within the same Windows session. Backend device indices are unrelated.
+
+The optional `last_failure` object is historical across retries and Lua resets.
+It includes `stage`, `code`, `age_ms` and `restart_required` at the time of failure.
+An optional `asset` identifies a package file. Missing fields mean unknown.
+No line text, voice paths or raw driver messages are included.
+When available, `used_bytes` and `budget_bytes` describe local GPU memory for the
+process at failure. `pressure` indicates usage at or above 95% of that budget.
+Pressure alone does not establish the cause of a device failure.
+`commit_free_bytes` reports available commit at failure.
+The Vulkan backend can also supply `vk_result` and the requested buffer size in `request_bytes`.
