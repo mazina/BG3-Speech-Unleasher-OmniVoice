@@ -9,6 +9,7 @@
 #include "voices.h"
 #include <mutex>
 #include "se_resolve.h"
+#include "native_diagnostics.h"
 #include "se_initialize_hook.h"
 #include "vendor/runtime_module.h"
 #include "vendor/se_abi.h"
@@ -18,7 +19,7 @@
 #pragma comment(lib,"uuid.lib")
 static Byte* seBase;static HINSTANCE module;static std::atomic_flag started=ATOMIC_FLAG_INIT;static SpeechService* service;static FILE* logFile;static std::mutex& LogMutex(){static std::mutex value;return value;}
 static void Log(std::string const&text){std::lock_guard lock(LogMutex());if(logFile){fprintf(logFile,"%llu %s\n",GetTickCount64(),text.c_str());fflush(logFile);}}
-static constexpr char OmniVoiceVersion[] = "1.0.1";
+static constexpr char OmniVoiceVersion[] = "1.0.2";
 
 static void ReportStartup(const std::string& message) {
     const std::string versionedMessage = std::string("v") + OmniVoiceVersion + " " + message;
@@ -40,6 +41,17 @@ static uintptr_t rvaToLString=0;
 static std::string_view String(void*L,int i){size_t length=0;auto text=Se<char const*(*)(void*,int,size_t*)>(rvaToLString)(L,i,&length);if(!text||length>16*1024*1024)throw std::runtime_error("String argument required, at most 16 MiB");return {text,length};}static uint64_t Integer(void*L,int i){auto v=At(L,i);if(v->tag!=19||v->integer<=0)throw std::runtime_error("Positive integer request id required");return uint64_t(v->integer);}
 template<class F>int Safe(void*L,F f){try{return f();}catch(std::exception const&e){PushNil(L);PushText(L,e.what());return 2;}}
 static VoiceStore* voices=nullptr;
+static int Diagnostics(void* L) {
+    return Safe(L,[&] {
+        auto result = service->diagnostics();
+        result["schema"] = 1;
+        result["version"] = OmniVoiceVersion;
+        result["se_target"] = 33;
+        NativeDiagnostics::worker.append(result);
+        PushText(L,result.dump(-1,' ',false,Json::error_handler_t::replace));
+        return 1;
+    });
+}
 static int Status(void*L){return Safe(L,[&]{PushText(L,service->status().dump());return 1;});}
 static int Speak(void*L){return Safe(L,[&]{PushInt(L,service->speak(Json::parse(String(L,1))));return 1;});}
 static int Poll(void*L){return Safe(L,[&]{uint64_t revision=0;if(Top(L)>=2){auto v=At(L,2);if(v->tag!=19||v->integer<0)throw std::runtime_error("Nonnegative integer revision required");revision=uint64_t(v->integer);}PushText(L,service->poll(Integer(L,1),revision).dump());return 1;});}
@@ -60,7 +72,7 @@ static int CancelVoiceSetup(void*L){return Safe(L,[&]{voices->reset();return 0;}
 static OptionalInt Load(void*state,char const*text){auto code=Borrow(text),name=Borrow("NativeOmniVoiceBindings");OptionalInt ret{};Se<OptionalInt*(*)(void*,OptionalInt*,SeString const*,SeString const*,int)>(RVA_LoadScript)(state,&ret,&code,&name,0);return ret;}
 static void Bind(void*L,char const*n,int(*fn)(void*)){PushText(L,n);Se<void(*)(void*,int(*)(void*),int)>(RVA_PushClosure)(L,fn,0);Se<void(*)(void*,int)>(RVA_SetTable)(L,-3);}
 static InitializeFn nextInitialize;
-static void InitializeState(void*state){nextInitialize(state);service->reset();voices->reset();void*L=Field<void*>(state,SeAbi::StateLua);int top=Top(L);if(!Se<int(*)(void*,int)>(RVA_CheckStack)(L,64)){ReportStartup("FAILED: Cannot reserve Lua binding stack");return;}try{auto r=Load(state,"local a={};rawset(Ext,'OmniVoice',a);return a");if(!r.hasValue||r.value!=1)throw std::runtime_error("Cannot create native API table");Bind(L,"Status",Status);Bind(L,"Speak",Speak);Bind(L,"Poll",Poll);Bind(L,"Clock",Clock);Bind(L,"Configure",Configure);Bind(L,"Unload",Unload);Bind(L,"PrepareVoices",PrepareVoices);Bind(L,"Cancel",Cancel);Bind(L,"StopAll",StopAll);Bind(L,"Pause",Pause);Bind(L,"Resume",Resume);Bind(L,"Release",Release);Bind(L,"Timeline",Timeline);Bind(L,"Voices",Voices);Bind(L,"InstallVoice",InstallVoice);Bind(L,"PollVoice",PollVoice);Bind(L,"CancelVoiceSetup",CancelVoiceSetup);auto cleanup=Load(state,"Ext.Events.Shutdown:Subscribe(function() Ext.OmniVoice.StopAll() end); Ext.Events.GameStateChanged:Subscribe(function(e) if tostring(e.ToState) == \"UnloadLevel\" or tostring(e.ToState) == \"Disconnect\" then Ext.OmniVoice.StopAll() end end)");if(!cleanup.hasValue)throw std::runtime_error("Cannot register speech cleanup handlers");ReportStartup("LOADED: Client OmniVoice API initialized");}catch(std::exception const&e){ReportStartup(std::string("FAILED: ") + e.what());}SetTop(L,top);}
+static void InitializeState(void*state){nextInitialize(state);service->reset();voices->reset();void*L=Field<void*>(state,SeAbi::StateLua);int top=Top(L);if(!Se<int(*)(void*,int)>(RVA_CheckStack)(L,64)){ReportStartup("FAILED: Cannot reserve Lua binding stack");return;}try{auto r=Load(state,"local a={};rawset(Ext,'OmniVoice',a);return a");if(!r.hasValue||r.value!=1)throw std::runtime_error("Cannot create native API table");Bind(L,"Status",Status);Bind(L,"Diagnostics",Diagnostics);Bind(L,"Speak",Speak);Bind(L,"Poll",Poll);Bind(L,"Clock",Clock);Bind(L,"Configure",Configure);Bind(L,"Unload",Unload);Bind(L,"PrepareVoices",PrepareVoices);Bind(L,"Cancel",Cancel);Bind(L,"StopAll",StopAll);Bind(L,"Pause",Pause);Bind(L,"Resume",Resume);Bind(L,"Release",Release);Bind(L,"Timeline",Timeline);Bind(L,"Voices",Voices);Bind(L,"InstallVoice",InstallVoice);Bind(L,"PollVoice",PollVoice);Bind(L,"CancelVoiceSetup",CancelVoiceSetup);auto cleanup=Load(state,"Ext.Events.Shutdown:Subscribe(function() Ext.OmniVoice.StopAll() end); Ext.Events.GameStateChanged:Subscribe(function(e) if tostring(e.ToState) == \"UnloadLevel\" or tostring(e.ToState) == \"Disconnect\" then Ext.OmniVoice.StopAll() end end)");if(!cleanup.hasValue)throw std::runtime_error("Cannot register speech cleanup handlers");ReportStartup("LOADED: Client OmniVoice API initialized");}catch(std::exception const&e){ReportStartup(std::string("FAILED: ") + e.what());}SetTop(L,top);}
 extern "C" __declspec(dllexport) void* MazzleClientInitializeHook(){return reinterpret_cast<void*>(InitializeState);}
 static void Start(){HMODULE pinned{};if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(&Start),&pinned))throw std::runtime_error("Cannot pin process-lifetime native module");PWSTR appData=nullptr;if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_DEFAULT,nullptr,&appData)))throw std::runtime_error("LocalAppData unavailable");std::filesystem::path root=std::filesystem::path(appData)/"Larian Studios"/"Baldur's Gate 3"/"Script Extender";CoTaskMemFree(appData);std::filesystem::create_directories(root);logFile=_wfsopen((root/"MazzleNativeOmniVoice.log").c_str(),L"w",_SH_DENYNO);auto nativeMods=std::filesystem::path(RuntimeModule::ModulePath(module)).parent_path();
  auto assets=nativeMods/"MazzleOmniVoice";

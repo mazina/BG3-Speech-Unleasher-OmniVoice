@@ -7,12 +7,12 @@ void refreshFull() {
   XAUDIO2_VOICE_STATE snapshot{};a.source->GetState(&snapshot);
   j.position=std::min(j.duration,double(snapshot.SamplesPlayed)*j.duration/double(j.samples));
   if(j.cancelled){a.source->Stop();j.state="cancelled";}
-  else if(FAILED(a.error.load())){a.source->Stop();j.state="failed";j.error="Native audio device failed";}
+  else if(FAILED(a.error.load())){a.source->Stop();j.state="failed";NativeDiagnostics::worker.record({"playback","AUDIO_DEVICE"});j.error="Native audio device failed";}
   else if(a.started&&a.ended){j.state="completed";j.position=j.duration;}
   else if(a.started) {
    if(j.paused&&j.state=="playing"){a.source->Stop();j.state="paused";}
    else if(!j.paused&&j.state=="paused") {
-    auto hr=a.source->Start();if(FAILED(hr)){j.state="failed";j.error="Cannot resume native audio";}else j.state="playing";
+    auto hr=a.source->Start();if(FAILED(hr)){j.state="failed";NativeDiagnostics::worker.record({"playback","AUDIO_DEVICE"});j.error="Cannot resume native audio";}else j.state="playing";
    }
   }
   if(Terminal(j.state)){
@@ -23,9 +23,9 @@ void refreshFull() {
  if(playbackOwner||stopping)return;
  for(auto& [id,job]:jobs) {
   if(!job->full||job->full->started||job->paused||job->cancelled||Terminal(job->state))continue;
-  if(!fullEngineRunning){auto hr=fullEngine->StartEngine();if(FAILED(hr)){job->state="failed";job->error="Cannot start native audio engine";continue;}fullEngineRunning=true;}
+  if(!fullEngineRunning){auto hr=fullEngine->StartEngine();if(FAILED(hr)){job->state="failed";NativeDiagnostics::worker.record({"playback","AUDIO_DEVICE"});job->error="Cannot start native audio engine";continue;}fullEngineRunning=true;}
   auto hr=job->full->source->Start();
-  if(FAILED(hr)){job->state="failed";job->error="Cannot start native audio";continue;}
+  if(FAILED(hr)){job->state="failed";NativeDiagnostics::worker.record({"playback","AUDIO_DEVICE"});job->error="Cannot start native audio";continue;}
   job->full->started=true;job->state="playing";playbackOwner=id;break;
  }
  if(!playbackOwner&&fullEngineRunning){fullEngine->StopEngine();fullEngineRunning=false;}
